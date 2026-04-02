@@ -1,3 +1,4 @@
+// middleware.ts
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
@@ -28,10 +29,22 @@ export async function middleware(request: NextRequest) {
   const isDashboardRoute = pathname.startsWith('/projects') || pathname.startsWith('/api/projects')
 
   if (!user && isDashboardRoute) {
-    return NextResponse.redirect(new URL('/login', request.url))
+    const redirectUrl = new URL('/login', request.url)
+    const redirectResponse = NextResponse.redirect(redirectUrl)
+    // Copy refreshed session cookies onto the redirect so the browser receives them
+    supabaseResponse.cookies.getAll().forEach(cookie => {
+      redirectResponse.cookies.set(cookie.name, cookie.value)
+    })
+    return redirectResponse
   }
+
   if (user && isAuthRoute) {
-    return NextResponse.redirect(new URL('/projects', request.url))
+    const redirectUrl = new URL('/projects', request.url)
+    const redirectResponse = NextResponse.redirect(redirectUrl)
+    supabaseResponse.cookies.getAll().forEach(cookie => {
+      redirectResponse.cookies.set(cookie.name, cookie.value)
+    })
+    return redirectResponse
   }
 
   return supabaseResponse
