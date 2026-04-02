@@ -2,6 +2,15 @@
 
 create extension if not exists "uuid-ossp";
 
+-- Auto-update updated_at on row modification
+create or replace function set_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
 -- projects
 create table projects (
   id uuid primary key default uuid_generate_v4(),
@@ -9,8 +18,8 @@ create table projects (
   name text not null,
   source_type text not null check (source_type in ('excel', 'png')),
   status text not null default 'draft' check (status in ('draft','processing','ready','failed','completed')),
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table projects enable row level security;
 create policy "projects: owner only" on projects
@@ -26,9 +35,9 @@ create table designs (
   cloudinary_public_id text,
   preview_url text,
   status text not null default 'pending' check (status in ('pending','loaded','failed','selected','generated')),
-  is_selected boolean default false,
+  is_selected boolean not null default false,
   error_message text,
-  created_at timestamptz default now()
+  created_at timestamptz not null default now()
 );
 alter table designs enable row level security;
 create policy "designs: owner via project" on designs
@@ -44,8 +53,8 @@ create table design_generation_jobs (
   padding integer not null default 0 check (padding >= 0 and padding <= 20),
   status text not null default 'queued' check (status in ('queued','processing','completed','failed','partial_failed')),
   error_message text,
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table design_generation_jobs enable row level security;
 create policy "design_generation_jobs: owner via project" on design_generation_jobs
@@ -64,7 +73,7 @@ create table generated_pngs (
   padding integer,
   status text not null default 'processing' check (status in ('processing','success','failed')),
   error_message text,
-  created_at timestamptz default now()
+  created_at timestamptz not null default now()
 );
 alter table generated_pngs enable row level security;
 create policy "generated_pngs: owner via project" on generated_pngs
@@ -78,7 +87,7 @@ create table mockups (
   storage_path text not null,
   preview_url text,
   status text not null default 'uploaded' check (status in ('uploaded','ready','failed')),
-  created_at timestamptz default now()
+  created_at timestamptz not null default now()
 );
 alter table mockups enable row level security;
 create policy "mockups: owner via project" on mockups
@@ -95,9 +104,9 @@ create table mockup_placements (
   y numeric not null default 0,
   scale numeric not null default 1,
   rotation numeric,
-  is_saved boolean default false,
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  is_saved boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table mockup_placements enable row level security;
 create policy "mockup_placements: owner via project" on mockup_placements
@@ -110,8 +119,8 @@ create table mockup_generation_jobs (
   project_id uuid references projects(id) on delete cascade not null,
   status text not null default 'queued' check (status in ('queued','processing','completed','failed','partial_failed')),
   error_message text,
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table mockup_generation_jobs enable row level security;
 create policy "mockup_generation_jobs: owner via project" on mockup_generation_jobs
@@ -127,7 +136,7 @@ create table mockup_outputs (
   output_url text,
   status text not null default 'processing' check (status in ('processing','success','failed')),
   error_message text,
-  created_at timestamptz default now()
+  created_at timestamptz not null default now()
 );
 alter table mockup_outputs enable row level security;
 create policy "mockup_outputs: owner via project" on mockup_outputs
@@ -141,8 +150,8 @@ create table listing_jobs (
   prompt text not null,
   status text not null default 'queued' check (status in ('queued','processing','completed','failed','partial_failed')),
   error_message text,
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table listing_jobs enable row level security;
 create policy "listing_jobs: owner via project" on listing_jobs
@@ -158,12 +167,66 @@ create table listings (
   title text,
   description text,
   tags_json jsonb,
-  status text not null default 'success' check (status in ('success','failed')),
+  status text not null default 'failed' check (status in ('success','failed')),
   error_message text,
-  created_at timestamptz default now(),
-  updated_at timestamptz default now()
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
 alter table listings enable row level security;
 create policy "listings: owner via project" on listings
   using (exists (select 1 from projects where projects.id = listings.project_id and projects.user_id = auth.uid()))
   with check (exists (select 1 from projects where projects.id = listings.project_id and projects.user_id = auth.uid()));
+
+-- Indexes
+create index on projects (user_id);
+create index on projects (status);
+
+create index on designs (project_id);
+create index on designs (project_id, is_selected);
+create index on designs (status);
+
+create index on design_generation_jobs (project_id);
+create index on design_generation_jobs (status);
+
+create index on generated_pngs (project_id);
+create index on generated_pngs (design_id);
+create index on generated_pngs (status);
+
+create index on mockups (project_id);
+
+create index on mockup_placements (project_id);
+create index on mockup_placements (mockup_id);
+
+create index on mockup_generation_jobs (project_id);
+create index on mockup_generation_jobs (status);
+
+create index on mockup_outputs (project_id);
+create index on mockup_outputs (mockup_id);
+create index on mockup_outputs (design_id);
+create index on mockup_outputs (status);
+
+create index on listing_jobs (project_id);
+create index on listing_jobs (status);
+
+create index on listings (project_id);
+create index on listings (mockup_output_id);
+create index on listings (status);
+
+-- updated_at triggers
+create trigger set_projects_updated_at before update on projects
+  for each row execute function set_updated_at();
+
+create trigger set_design_generation_jobs_updated_at before update on design_generation_jobs
+  for each row execute function set_updated_at();
+
+create trigger set_mockup_placements_updated_at before update on mockup_placements
+  for each row execute function set_updated_at();
+
+create trigger set_mockup_generation_jobs_updated_at before update on mockup_generation_jobs
+  for each row execute function set_updated_at();
+
+create trigger set_listing_jobs_updated_at before update on listing_jobs
+  for each row execute function set_updated_at();
+
+create trigger set_listings_updated_at before update on listings
+  for each row execute function set_updated_at();
