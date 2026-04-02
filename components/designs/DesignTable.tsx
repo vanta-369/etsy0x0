@@ -46,8 +46,8 @@ export function DesignTable({ designs, onToggle }: Props) {
       accessorKey: 'original_url',
       header: 'URL',
       cell: ({ getValue }) => (
-        <span className="text-xs text-gray-600 truncate max-w-xs block" title={getValue<string>() ?? ''}>
-          {getValue<string>() ?? '—'}
+        <span className="text-xs text-gray-600 truncate max-w-xs block" title={getValue<string | null>() ?? ''}>
+          {getValue<string | null>() ?? '—'}
         </span>
       ),
     },

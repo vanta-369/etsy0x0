@@ -9,7 +9,7 @@ export function useDesigns(projectId: string) {
 
   const fetchDesigns = useCallback(async () => {
     const res = await fetch(`/api/projects/${projectId}/designs`)
-    if (!res.ok) { setError('Failed to load designs'); return }
+    if (!res.ok) { setError('Failed to load designs'); setLoading(false); return }
     const data = await res.json()
     setDesigns(data)
     setLoading(false)
