@@ -1,6 +1,7 @@
 import { getAuthUser } from '@/lib/auth/get-user'
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
+import { Toaster } from '@/components/ui/sonner'
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
   try {
@@ -17,6 +18,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
         </Link>
       </nav>
       <main className="max-w-6xl mx-auto px-6 py-8">{children}</main>
+      <Toaster />
     </div>
   )
 }
