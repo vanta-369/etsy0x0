@@ -32,4 +32,13 @@ describe('isSafeUrl', () => {
   it('blocks malformed URL', () => {
     expect(isSafeUrl('not-a-url')).toBe(false)
   })
+  it('blocks octal IP 0177.0.0.1', () => {
+    expect(isSafeUrl('http://0177.0.0.1/image.png')).toBe(false)
+  })
+  it('blocks hex IP 0x7f000001', () => {
+    expect(isSafeUrl('http://0x7f000001/image.png')).toBe(false)
+  })
+  it('blocks decimal integer IP 2130706433', () => {
+    expect(isSafeUrl('http://2130706433/image.png')).toBe(false)
+  })
 })

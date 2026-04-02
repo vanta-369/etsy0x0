@@ -10,6 +10,38 @@ const PRIVATE_IP_PATTERNS = [
   /^fe80:/i,
 ]
 
+function normalizeHostname(hostname: string): string {
+  // Attempt to convert octal/hex/decimal-integer IP forms to dotted-decimal.
+  // e.g. 0177.0.0.1 (octal) → 127.0.0.1, 0x7f000001 (hex) → 127.0.0.1
+  // Pure decimal integer form: 2130706433 → 127.0.0.1
+  const parts = hostname.split('.')
+
+  // Single segment: could be a decimal integer like 2130706433
+  if (parts.length === 1 && /^\d+$/.test(hostname)) {
+    const int = parseInt(hostname, 10)
+    if (int >= 0 && int <= 0xffffffff) {
+      return [
+        (int >>> 24) & 0xff,
+        (int >>> 16) & 0xff,
+        (int >>> 8) & 0xff,
+        int & 0xff,
+      ].join('.')
+    }
+  }
+
+  // Four segments: normalize each from octal/hex to decimal
+  if (parts.length === 4) {
+    const normalized = parts.map(part => {
+      if (/^0x[0-9a-f]+$/i.test(part)) return String(parseInt(part, 16))
+      if (/^0\d+$/.test(part)) return String(parseInt(part, 8))
+      return part
+    })
+    return normalized.join('.')
+  }
+
+  return hostname
+}
+
 export function isSafeUrl(urlString: string): boolean {
   let url: URL
   try {
@@ -20,7 +52,7 @@ export function isSafeUrl(urlString: string): boolean {
 
   if (!['http:', 'https:'].includes(url.protocol)) return false
 
-  const hostname = url.hostname
+  const hostname = normalizeHostname(url.hostname)
   for (const pattern of PRIVATE_IP_PATTERNS) {
     if (pattern.test(hostname)) return false
   }
@@ -42,7 +74,7 @@ export async function fetchSafe(
   try {
     const response = await fetch(urlString, {
       signal: controller.signal,
-      redirect: 'follow',
+      redirect: 'error',  // changed from 'follow'
     })
 
     if (!response.ok) {
