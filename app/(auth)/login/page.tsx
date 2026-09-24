@@ -1,7 +1,6 @@
 // app/(auth)/login/page.tsx
 'use client'
 import { useState } from 'react'
-import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,7 +9,6 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import Link from 'next/link'
 
 export default function LoginPage() {
-  const router = useRouter()
   const supabase = createClient()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -22,10 +20,11 @@ export default function LoginPage() {
     setError(null)
     setLoading(true)
     const { error } = await supabase.auth.signInWithPassword({ email, password })
-    setLoading(false)
-    if (error) { setError(error.message); return }
-    router.push('/projects')
-    router.refresh()
+    if (error) { setLoading(false); setError(error.message); return }
+    // Hard navigation so the just-set auth cookies are included in the next
+    // request — router.push() races the cookie write and lands on a blank
+    // dashboard when the server-side auth check fires too early.
+    window.location.assign('/projects')
   }
 
   return (

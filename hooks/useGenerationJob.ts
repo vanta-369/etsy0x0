@@ -61,7 +61,9 @@ export function useGenerationJob(
     if (!active) return
     if (stoppedRef.current) return
 
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setPolling(true)
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setError(null)
 
     void fetchData()
