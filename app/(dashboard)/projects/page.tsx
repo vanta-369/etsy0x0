@@ -7,6 +7,7 @@ import { toast } from 'sonner'
 import MockupsEmbed from '@/components/MockupsEmbed'
 import SeoListingEmbed from '@/components/SeoListingEmbed'
 import StudioTools from '@/components/studio/StudioTools'
+import { pullImageFromCell, isProductPageUrl, titleFromImportRow } from '@/lib/imports/product-urls'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -129,42 +130,6 @@ function weservUrl(url: string): string {
   }
   const stripped = url.replace(/^https?:\/\//i, '')
   return `https://images.weserv.nl/?url=${encodeURIComponent(stripped)}`
-}
-
-// Google-Search-style exports (Fanatics / clickoneshirt / etc.) often ship
-// with the actual image URL already embedded — either as a direct src column
-// ("YQ4gaf src"), wrapped in a Google /imgres link, or as a base64 data URI.
-// Returns the underlying image URL if found, null otherwise. Shared between
-// the Excel/CSV upload parser and the paste-from-clipboard handler.
-function pullImageFromCell(s: string): string | null {
-  if (/^data:image\//i.test(s)) return s
-  if (/^https?:\/\//i.test(s)) {
-    if (/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(s)) return s
-    if (/\b(?:encrypted-tbn\d?\.gstatic\.com|lh\d\.googleusercontent\.com|tse\d?\.mm\.bing\.net)\b/i.test(s)) return s
-    try {
-      const u = new URL(s)
-      if (u.hostname.includes('google.')) {
-        const direct = u.searchParams.get('imgurl')
-        if (direct) return decodeURIComponent(direct)
-      }
-    } catch { /* not a URL */ }
-  }
-  return null
-}
-
-// True iff a string looks like a real product/listing URL — i.e. NOT an image
-// CDN, NOT a Google search wrapper, NOT a /imgres link. Used by the row
-// parser so the "first URL on the row" pick doesn't accidentally land on the
-// image column.
-function isProductPageUrl(s: string): boolean {
-  if (!/^https?:\/\//i.test(s)) return false
-  if (pullImageFromCell(s) === s) return false
-  if (/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.test(s)) return false
-  try {
-    const host = new URL(s).hostname
-    if (host.includes('google.')) return false
-  } catch { /* unparseable */ }
-  return true
 }
 
 // Unwrap whichever proxy wrapper sits on top of an image URL, returning the
@@ -348,6 +313,60 @@ function loadImg(src: string): Promise<HTMLImageElement> {
   })
 }
 
+// Grid cards render images with object-cover inside a 3:4 box, and crop rects
+// are stored as percentages of that box. This maps a crop back onto the
+// image's natural pixels so the output matches what the card shows.
+const GRID_CARD_ASPECT = 3 / 4
+
+function cropToCanvas(img: HTMLImageElement, crop: CropRect | null): HTMLCanvasElement {
+  const nw = img.naturalWidth
+  const nh = img.naturalHeight
+  const canvas = document.createElement('canvas')
+  if (!crop) {
+    canvas.width = nw
+    canvas.height = nh
+    canvas.getContext('2d')!.drawImage(img, 0, 0)
+    return canvas
+  }
+  let visW = nw, visH = nh, offX = 0, offY = 0
+  if (nw / nh > GRID_CARD_ASPECT) { visW = nh * GRID_CARD_ASPECT; offX = (nw - visW) / 2 }
+  else { visH = nw / GRID_CARD_ASPECT; offY = (nh - visH) / 2 }
+  const sx = Math.min(nw - 1, Math.max(0, Math.round(offX + (crop.x / 100) * visW)))
+  const sy = Math.min(nh - 1, Math.max(0, Math.round(offY + (crop.y / 100) * visH)))
+  const sw = Math.max(1, Math.min(nw - sx, Math.round((crop.w / 100) * visW)))
+  const sh = Math.max(1, Math.min(nh - sy, Math.round((crop.h / 100) * visH)))
+  canvas.width = sw
+  canvas.height = sh
+  canvas.getContext('2d')!.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
+  return canvas
+}
+
+// Fetch an image as a blob (keeps the canvas untainted). Falls back to the
+// local proxy when the first source refuses the request.
+async function fetchImageBlob(src: string): Promise<Blob> {
+  try {
+    const r = await fetch(src)
+    if (!r.ok) throw new Error(`Fetch ${r.status}`)
+    return await r.blob()
+  } catch (err) {
+    if (src.startsWith('/api/proxy-image?') || /^(data|blob):/i.test(src)) throw err
+    const r = await fetch(`/api/proxy-image?url=${encodeURIComponent(unwrapProxy(src))}`)
+    if (!r.ok) throw new Error(`Fetch ${r.status}`)
+    return await r.blob()
+  }
+}
+
+async function croppedPngBlob(src: string, crop: CropRect | null): Promise<Blob> {
+  const objUrl = URL.createObjectURL(await fetchImageBlob(src))
+  try {
+    const canvas = cropToCanvas(await loadImg(objUrl), crop)
+    return await new Promise<Blob>((res, rej) =>
+      canvas.toBlob(b => b ? res(b) : rej(new Error('Could not read image pixels')), 'image/png'))
+  } finally {
+    URL.revokeObjectURL(objUrl)
+  }
+}
+
 // ─── Step indicator ──────────────────────────────────────────────────────────
 
 const STEPS: { key: string; label: string; icon: string; alwaysUnlocked?: boolean; externalRoute?: string; colorTheme?: 'teal' | 'orange' }[] = [
@@ -474,6 +493,10 @@ export default function ProjectsPage() {
   const [gridFilter, setGridFilter] = useState<'all'|'loaded'|'loading'|'failed'>('all')
   const [crop, setCrop] = useState<CropRect | null>(null)
   const [cropMode, setCropMode] = useState(false)
+  // Per-design crop overrides (item id → rect) for designs the shared crop
+  // doesn't fit. cropTargetId is the single card being recropped, if any.
+  const [itemCrops, setItemCrops] = useState<Record<string, CropRect>>({})
+  const [cropTargetId, setCropTargetId] = useState<string | null>(null)
   const cropDragRef = useRef<{ startX: number; startY: number; currentX: number; currentY: number; active: boolean; el: HTMLDivElement | null }>({ startX: 0, startY: 0, currentX: 0, currentY: 0, active: false, el: null })
   const [liveCrop, setLiveCrop] = useState<CropRect | null>(null)
   const [showDupes, setShowDupes] = useState(false)
@@ -513,28 +536,18 @@ export default function ProjectsPage() {
     try {
       type Parsed = {
         url: string
+        title?: string | null
         imageUrl: string | null
         postedAgo: string | null
         postedAgoHours: number | null
       }
       const parsed: Parsed[] = []
 
-      const lines = text.split(/\r?\n/).map(l => l.replace(/\r$/, '')).filter(l => l.trim())
-      // Tab-separated = pasted from Excel/Sheets. Comma-separated = CSV.
-      // Fall back to line-as-single-cell for plain URL lists.
-      const hasTabs = lines.some(l => l.includes('\t'))
-      const splitRow = (line: string): string[] => {
-        if (hasTabs) return line.split('\t')
-        // Very light CSV split — keeps it simple (won't handle multi-line
-        // quoted cells but that's rare for URL exports).
-        if (line.includes(',')) {
-          return line.split(',').map(c => c.replace(/^"|"$/g, ''))
-        }
-        return [line]
-      }
-
-      for (const line of lines) {
-        const cells = splitRow(line)
+      const XLSX = await import('xlsx')
+      const workbook = XLSX.read(text, { type: 'string', raw: true })
+      const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], { header: 1 })
+      for (const row of rows) {
+        const cells = row.filter((cell): cell is string => typeof cell === 'string')
         let rowUrl: string | null = null
         let rowImg: string | null = null
         let rowTime: string | null = null
@@ -553,7 +566,7 @@ export default function ProjectsPage() {
           if (!rowUrl && isProductPageUrl(s)) rowUrl = s
         }
         if (!rowUrl) continue
-        parsed.push({ url: rowUrl, imageUrl: rowImg, postedAgo: rowTime, postedAgoHours: rowHours })
+        parsed.push({ url: rowUrl, title: titleFromImportRow(row, rows[0]), imageUrl: rowImg, postedAgo: rowTime, postedAgoHours: rowHours })
       }
 
       // If row-based parsing found nothing (e.g. a paragraph with URLs
@@ -590,7 +603,7 @@ export default function ProjectsPage() {
         imageUrl: p.imageUrl ? weservUrl(p.imageUrl) : null,
         status: p.imageUrl ? 'done' : 'pending',
         error: null,
-        title: titleFromUrl(p.url),
+        title: p.title ?? titleFromUrl(p.url),
         postedAgo: p.postedAgo,
         postedAgoHours: p.postedAgoHours,
       })))
@@ -677,6 +690,7 @@ export default function ProjectsPage() {
       // "Hide Duplicates" toggle in the toolbar handles filtering after.
       type Parsed = {
         url: string
+        title?: string | null
         imageUrl: string | null
         postedAgo: string | null
         postedAgoHours: number | null
@@ -711,10 +725,17 @@ export default function ProjectsPage() {
             if (!rowUrl && isProductPageUrl(s)) rowUrl = s
           }
           if (!rowUrl) continue
-          parsed.push({ url: rowUrl, imageUrl: rowImg, postedAgo: rowTime, postedAgoHours: rowHours })
+          parsed.push({ url: rowUrl, title: titleFromImportRow(row, rows[0]), imageUrl: rowImg, postedAgo: rowTime, postedAgoHours: rowHours })
         }
       }
-      if (!parsed.length) { toast.error('No URLs found in file'); setUploadLoading(false); return }
+      if (!parsed.length) {
+        toast.error('No product links found in this file', {
+          description: 'CSV / Excel imports need a column containing full https:// product links. Export the product link (href) field from Google Shopping, then upload again, or paste product links above. Names and prices alone cannot be imported.',
+          duration: 12000,
+        })
+        setUploadLoading(false)
+        return
+      }
 
       // Propagate embedded image URLs across rows that share the same product
       // URL. If row 1 has the Knicks-hat URL + image, but rows 17, 42 only
@@ -741,7 +762,7 @@ export default function ProjectsPage() {
         imageUrl: p.imageUrl ? weservUrl(p.imageUrl) : null,
         status: p.imageUrl ? 'done' : 'pending',
         error: null,
-        title: titleFromUrl(p.url),
+        title: p.title ?? titleFromUrl(p.url),
         postedAgo: p.postedAgo,
         postedAgoHours: p.postedAgoHours,
       })))
@@ -1331,6 +1352,87 @@ export default function ProjectsPage() {
     }
   }
 
+  // Download the cropped area of every selected item as PNGs in one ZIP. Each
+  // design uses its own crop when it has one, otherwise the shared crop.
+  // (The clipboard can only hold a single image, so "all at once" has to be
+  // files rather than a copy.)
+  const downloadSelectedCropped = async () => {
+    const items = selectedInDisplayOrder().filter(i => i.imageUrl && (itemCrops[i.id] ?? crop))
+    if (!items.length) { toast.error('Select at least one cropped image'); return }
+    toast.info(`Cropping ${items.length} image${items.length !== 1 ? 's' : ''}…`)
+    try {
+      const JSZip = (await import('jszip')).default
+      const zip = new JSZip()
+      // Reserve filenames up front so numbering follows the grid order.
+      const seen = new Map<string, number>()
+      const queue = items.map((item, idx) => {
+        const base = filenameFromTitle(item.title)
+        const n = (seen.get(base) ?? 0) + 1
+        seen.set(base, n)
+        const prefix = String(idx + 1).padStart(String(items.length).length, '0')
+        return { item, fileName: `${prefix} - ${n === 1 ? base : `${base} (${n})`}.png` }
+      })
+      let done = 0
+      const worker = async () => {
+        while (queue.length) {
+          const { item, fileName } = queue.shift()!
+          try {
+            zip.file(fileName, await croppedPngBlob(item.imageUrl!, itemCrops[item.id] ?? crop))
+            done++
+          } catch (err) {
+            console.error('Skipping', item.title, err)
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(6, items.length) }, () => worker()))
+      if (!done) throw new Error('No image could be cropped')
+      const out = await zip.generateAsync({ type: 'blob' })
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(out)
+      a.download = `cropped-designs-${new Date().toISOString().slice(0, 10)}.zip`
+      a.click()
+      const failed = items.length - done
+      toast.success(`Downloaded ${done} cropped image${done !== 1 ? 's' : ''}${failed ? ` (${failed} failed)` : ''}`)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Bundle failed')
+    }
+  }
+
+  // Bridge for the Auto Design Sender extension ("grab from ETSYcratch"): it
+  // asks this page for the selected designs, then reads them one at a time as
+  // PNG data URLs — cropped when a crop applies, the full image otherwise.
+  const designBridgeRef = useRef<{
+    list: () => { id: string; name: string; key: string }[]
+    read: (id: string) => Promise<string>
+  } | null>(null)
+  designBridgeRef.current = {
+    list: () => selectedInDisplayOrder().filter(i => i.imageUrl).map(i => ({
+      id: i.id,
+      name: filenameFromTitle(i.title),
+      // Changes when the design is recropped, so a re-grab picks up the new cut.
+      key: `${i.id}|${JSON.stringify(itemCrops[i.id] ?? crop ?? null)}`,
+    })),
+    read: async (id: string) => {
+      const item = gridItems.find(i => i.id === id)
+      if (!item?.imageUrl) throw new Error('Design not found')
+      const blob = await croppedPngBlob(item.imageUrl, itemCrops[id] ?? crop)
+      return await new Promise<string>((res, rej) => {
+        const r = new FileReader()
+        r.onload = () => res(r.result as string)
+        r.onerror = () => rej(new Error('Could not read image'))
+        r.readAsDataURL(blob)
+      })
+    },
+  }
+  useEffect(() => {
+    const w = window as unknown as Record<string, unknown>
+    w.__etsycratchDesigns = {
+      list: () => designBridgeRef.current?.list() ?? [],
+      read: (id: string) => designBridgeRef.current!.read(id),
+    }
+    return () => { delete w.__etsycratchDesigns }
+  }, [])
+
   // Download just the extracted design PNGs of the selected items — pulls each
   // PNG via the proxy (avoids CORS on Amazon CDN), names each file by the row
   // title, and zips them. Items without an extractable PNG are skipped.
@@ -1412,20 +1514,7 @@ export default function ProjectsPage() {
         URL.revokeObjectURL(imgObjUrl)
 
         // 2️⃣ Crop to the selected area (or full image if no crop set)
-        const srcCanvas = document.createElement('canvas')
-        if (crop) {
-          const sx = Math.round((crop.x / 100) * srcImg.naturalWidth)
-          const sy = Math.round((crop.y / 100) * srcImg.naturalHeight)
-          const sw = Math.round((crop.w / 100) * srcImg.naturalWidth)
-          const sh = Math.round((crop.h / 100) * srcImg.naturalHeight)
-          srcCanvas.width  = sw
-          srcCanvas.height = sh
-          srcCanvas.getContext('2d')!.drawImage(srcImg, sx, sy, sw, sh, 0, 0, sw, sh)
-        } else {
-          srcCanvas.width  = srcImg.naturalWidth
-          srcCanvas.height = srcImg.naturalHeight
-          srcCanvas.getContext('2d')!.drawImage(srcImg, 0, 0)
-        }
+        const srcCanvas = cropToCanvas(srcImg, itemCrops[img.id] ?? crop)
         const croppedBase64 = srcCanvas.toDataURL('image/png').split(',')[1]
         if (!croppedBase64 || croppedBase64 === 'undefined') throw new Error('Could not read image pixels')
 
@@ -1841,7 +1930,7 @@ export default function ProjectsPage() {
                         {isDragActive ? 'Drop your file here' : 'Drop a CSV, Excel, or PNG file'}
                       </p>
                       <p className="text-xs text-gray-500 mt-1">.csv, .xlsx, .xls, .png</p>
-                      <p className="text-[11px] text-gray-600 mt-3">Auto-detects columns with product URLs</p>
+                      <p className="text-[11px] text-gray-500 mt-3">CSV / Excel must include full product links (https://). Export link URLs, not just names and prices. Image URLs are optional.</p>
                     </>
                   )}
                 </div>
@@ -2063,8 +2152,10 @@ export default function ProjectsPage() {
           if (!result.length) toast.info('No duplicate titles found')
         }
 
-        const handleCropMouseDown = (e: React.MouseEvent, el: HTMLDivElement) => {
+        const handleCropMouseDown = (e: React.MouseEvent, el: HTMLDivElement, itemId: string) => {
           if (!cropMode) return
+          // Recropping one design: only that card accepts the drag.
+          if (cropTargetId && cropTargetId !== itemId) return
           e.preventDefault()
           cropDragRef.current = { startX: e.clientX, startY: e.clientY, currentX: e.clientX, currentY: e.clientY, active: true, el }
           setLiveCrop(null)
@@ -2086,13 +2177,33 @@ export default function ProjectsPage() {
           if (!cropMode || !cropDragRef.current.active) return
           cropDragRef.current.active = false
           if (liveCrop && liveCrop.w > 2 && liveCrop.h > 2) {
-            setCrop(liveCrop); saveCropLS(liveCrop); setCropMode(false)
-            toast.success('Crop saved — applied to all designs')
+            if (cropTargetId) {
+              const id = cropTargetId
+              setItemCrops(prev => ({ ...prev, [id]: liveCrop }))
+              setCropTargetId(null); setCropMode(false)
+              toast.success('Crop saved for this design only')
+            } else {
+              setCrop(liveCrop); saveCropLS(liveCrop); setCropMode(false)
+              toast.success('Crop saved — applied to all designs')
+            }
           }
           setLiveCrop(null)
         }
 
-        const displayCrop = liveCrop ?? crop
+        // Copy just the cropped area of one design to the clipboard as a PNG.
+        // The blob is handed over as a promise so the clipboard write still
+        // counts as part of the click while the image loads.
+        const copyCroppedImage = async (src: string, rect: CropRect) => {
+          try {
+            await navigator.clipboard.write([
+              new ClipboardItem({ 'image/png': croppedPngBlob(src, rect) }),
+            ])
+            toast.success('Cropped image copied — paste it anywhere')
+          } catch (err) {
+            console.error('Copy cropped image failed', err)
+            toast.error('Could not copy the cropped image')
+          }
+        }
 
         const handleAiExplain = async (itemId: string, title: string) => {
           if (aiExplain?.loading) return
@@ -2135,7 +2246,7 @@ Reply concisely, no markdown.`,
 
               {/* Set Crop */}
               <button
-                onClick={() => { if (cropMode) { setCropMode(false) } else { setCropMode(true); toast.info('Drag on any image to set crop area') } }}
+                onClick={() => { setCropTargetId(null); setLiveCrop(null); if (cropMode) { setCropMode(false) } else { setCropMode(true); toast.info('Drag on any image to set crop area') } }}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors border ${
                   cropMode ? 'bg-blue-600 border-blue-600 text-white'
                   : crop ? 'bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20'
@@ -2162,7 +2273,7 @@ Reply concisely, no markdown.`,
                     </svg>
                     {showCropOnly ? 'Show Full' : 'Show Crop Only'}
                   </button>
-                  <button onClick={() => { setCrop(null); saveCropLS(null); setShowCropOnly(false); toast.success('Crop cleared') }}
+                  <button onClick={() => { setCrop(null); saveCropLS(null); setItemCrops({}); setShowCropOnly(false); toast.success('Crop cleared') }}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1e1e20] border border-[#333] text-gray-400 hover:text-red-400 hover:bg-red-500/10 transition-colors">
                     <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -2385,7 +2496,9 @@ Reply concisely, no markdown.`,
             {/* Crop mode banner */}
             {cropMode && (
               <div className="bg-blue-600/20 border-b border-blue-500/30 px-4 py-1.5 text-center text-xs text-blue-300 shrink-0">
-                Drag on any image to define the crop area — saved automatically for future sessions
+                {cropTargetId
+                  ? 'Drag on the highlighted design to set its own crop — the other designs keep the shared crop'
+                  : 'Drag on any image to define the crop area — saved automatically for future sessions'}
               </div>
             )}
 
@@ -2543,6 +2656,16 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                   </svg>
                   Download {gridSelected.size}
                 </button>
+                {(crop || Object.keys(itemCrops).length > 0) && (
+                  <button onClick={downloadSelectedCropped}
+                    title="Download only the cropped area of every selected design (ZIP of PNGs)"
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors flex items-center gap-1.5">
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 3v14h14M3 7h14v14" />
+                    </svg>
+                    Download Cropped {gridSelected.size}
+                  </button>
+                )}
                 {(() => {
                   // Count selected items that have an extractable PNG so the
                   // button shows an accurate count and disables when zero.
@@ -2686,6 +2809,15 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
             <div className="flex-1 p-4 overflow-y-auto" onMouseMove={handleCropMouseMove} onMouseUp={handleCropMouseUp}>
               <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))' }}>
                 {visible.map(item => {
+                  // This design's own crop wins over the shared one.
+                  const ec = itemCrops[item.id] ?? crop
+                  const isCropTarget = cropTargetId === item.id
+                  // While a crop is being drawn the card must show the full
+                  // image, otherwise the drag maps to the wrong pixels.
+                  const drawingHere = cropMode && (cropTargetId ? isCropTarget : true)
+                  const cardCropOnly = showCropOnly && !!ec && !drawingHere
+                  const overlayCrop = drawingHere ? (liveCrop ?? ec) : ec
+                  const canCrop = item.status === 'done' && !!item.imageUrl
                   return (
                     <div key={item.id}
                       onClick={() => !cropMode && item.status === 'done' && item.imageUrl && setGridSelected(prev => {
@@ -2695,8 +2827,10 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                         !cropMode && item.status === 'done' && gridSelected.has(item.id)
                           ? 'border-purple-500 ring-1 ring-purple-500/40'
                           : item.status === 'failed' ? 'border-red-500/30'
+                          : isCropTarget ? 'border-blue-500 ring-2 ring-blue-500/50'
                           : 'border-[#2a2a2a] hover:border-[#444]'
-                      } ${cropMode && item.status === 'done' ? 'cursor-crosshair' : 'cursor-pointer'}`}
+                      } ${cropMode && cropTargetId && !isCropTarget ? 'opacity-40 cursor-default'
+                        : cropMode && item.status === 'done' ? 'cursor-crosshair' : 'cursor-pointer'}`}
                     >
                       {/* Checkbox — only shown when there's an image to select */}
                       {item.status === 'done' && item.imageUrl && !cropMode && (
@@ -2723,16 +2857,16 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                       )}
 
                       {/* Image */}
-                      <div ref={el => { if (el) { (el as HTMLDivElement).onmousedown = (e) => handleCropMouseDown(e as unknown as React.MouseEvent, el as HTMLDivElement) } }}
+                      <div ref={el => { if (el) { (el as HTMLDivElement).onmousedown = (e) => handleCropMouseDown(e as unknown as React.MouseEvent, el as HTMLDivElement, item.id) } }}
                         className="relative aspect-[3/4] bg-[#111] flex items-center justify-center overflow-hidden select-none">
                         {item.status === 'done' && item.imageUrl ? (
-                          showCropOnly && crop ? (
+                          cardCropOnly && ec ? (
                             /* eslint-disable-next-line @next/next/no-img-element */
                             <img src={item.imageUrl} alt={item.title} draggable={false}
                               className="w-full h-full object-cover"
                               style={{
-                                clipPath: `inset(${crop.y}% ${100 - crop.x - crop.w}% ${100 - crop.y - crop.h}% ${crop.x}%)`,
-                                transform: `translate(${50 - (crop.x + crop.w / 2)}%, ${50 - (crop.y + crop.h / 2)}%) scale(${100 / crop.w}, ${100 / crop.h})`,
+                                clipPath: `inset(${ec.y}% ${100 - ec.x - ec.w}% ${100 - ec.y - ec.h}% ${ec.x}%)`,
+                                transform: `translate(${50 - (ec.x + ec.w / 2)}%, ${50 - (ec.y + ec.h / 2)}%) scale(${100 / ec.w}, ${100 / ec.h})`,
                                 transformOrigin: 'center',
                               }}
                               onError={e => retryImageOnce(e.currentTarget, item.imageUrl!)}
@@ -2767,10 +2901,10 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                           </div>
                         )}
                         {/* Crop overlay — only in full view */}
-                        {!showCropOnly && displayCrop && item.status === 'done' && (
+                        {!cardCropOnly && overlayCrop && item.status === 'done' && (
                           <div className="absolute pointer-events-none z-20" style={{
-                            left: `${displayCrop.x}%`, top: `${displayCrop.y}%`,
-                            width: `${displayCrop.w}%`, height: `${displayCrop.h}%`,
+                            left: `${overlayCrop.x}%`, top: `${overlayCrop.y}%`,
+                            width: `${overlayCrop.w}%`, height: `${overlayCrop.h}%`,
                             border: '2px solid #60a5fa', background: 'rgba(96,165,250,0.06)',
                           }}>
                             {[[-1,-1],[1,-1],[-1,1],[1,1]].map(([sx,sy],ci) => (
@@ -2782,9 +2916,50 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                           </div>
                         )}
                         {/* Crop-only badge */}
-                        {showCropOnly && crop && item.status === 'done' && (
-                          <div className="absolute bottom-1.5 right-1.5 z-10 bg-blue-600/80 text-white text-[9px] px-1.5 py-0.5 rounded-md backdrop-blur-sm">
-                            cropped
+                        {cardCropOnly && item.status === 'done' && (
+                          <div className={`absolute bottom-1.5 right-1.5 z-10 text-white text-[9px] px-1.5 py-0.5 rounded-md backdrop-blur-sm ${
+                            itemCrops[item.id] ? 'bg-amber-600/90' : 'bg-blue-600/80'
+                          }`}>
+                            {itemCrops[item.id] ? 'own crop' : 'cropped'}
+                          </div>
+                        )}
+
+                        {/* Crop actions — copy the cropped area, recrop just this
+                            design, or drop its own crop and go back to the shared one. */}
+                        {canCrop && ec && !cropMode && (
+                          <div className="absolute bottom-1.5 left-1.5 z-30 flex items-center gap-1">
+                            <button
+                              onClick={e => { e.stopPropagation(); copyCroppedImage(item.imageUrl!, ec) }}
+                              title="Copy cropped image"
+                              className="w-6 h-6 flex items-center justify-center rounded-md bg-black/75 text-white hover:bg-blue-600 backdrop-blur-sm transition-colors">
+                              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                              </svg>
+                            </button>
+                            <button
+                              onClick={e => {
+                                e.stopPropagation()
+                                setLiveCrop(null); setCropTargetId(item.id); setCropMode(true)
+                              }}
+                              title="Recrop this design only"
+                              className="w-6 h-6 flex items-center justify-center rounded-md bg-black/75 text-white hover:bg-blue-600 backdrop-blur-sm transition-colors">
+                              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 3v14h14M3 7h14v14" />
+                              </svg>
+                            </button>
+                            {itemCrops[item.id] && (
+                              <button
+                                onClick={e => {
+                                  e.stopPropagation()
+                                  setItemCrops(prev => { const n = { ...prev }; delete n[item.id]; return n })
+                                }}
+                                title="Remove this design's own crop (use the shared crop)"
+                                className="w-6 h-6 flex items-center justify-center rounded-md bg-black/75 text-amber-300 hover:bg-amber-600 hover:text-white backdrop-blur-sm transition-colors">
+                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 10h10a5 5 0 010 10H9M3 10l4-4M3 10l4 4" />
+                                </svg>
+                              </button>
+                            )}
                           </div>
                         )}
 
@@ -3199,10 +3374,13 @@ ${cells.map(c => `<a class="cell" href="${esc(c.url)}" target="_blank" rel="noop
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img src={img.url} alt={img.label} draggable={false}
                           className="w-full h-full object-cover"
-                          style={crop ? {
-                            transformOrigin: `${crop.x + crop.w / 2}% ${crop.y + crop.h / 2}%`,
-                            transform: `scale(${100 / crop.w}, ${100 / crop.h})`,
-                          } : {}}
+                          style={(() => {
+                            const c = itemCrops[img.id] ?? crop
+                            return c ? {
+                              transformOrigin: `${c.x + c.w / 2}% ${c.y + c.h / 2}%`,
+                              transform: `scale(${100 / c.w}, ${100 / c.h})`,
+                            } : {}
+                          })()}
                         />
                       </button>
                     ))}
