@@ -1402,13 +1402,14 @@ export default function ProjectsPage() {
   // asks this page for the selected designs, then reads them one at a time as
   // PNG data URLs — cropped when a crop applies, the full image otherwise.
   const designBridgeRef = useRef<{
-    list: () => { id: string; name: string; key: string }[]
+    list: () => { id: string; name: string; title: string; key: string }[]
     read: (id: string) => Promise<string>
   } | null>(null)
   designBridgeRef.current = {
     list: () => selectedInDisplayOrder().filter(i => i.imageUrl).map(i => ({
       id: i.id,
       name: filenameFromTitle(i.title),
+      title: i.title,
       // Changes when the design is recropped, so a re-grab picks up the new cut.
       key: `${i.id}|${JSON.stringify(itemCrops[i.id] ?? crop ?? null)}`,
     })),
